@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "abiVersion": 1,
+  "id": "mwc",
+  "name": "MimbleWimbleCoin",
+  "ticker": "MWC",
+  "version": "0.1.9",
+  "kind": "privacy",
+  "networkId": "mwc-mainnet",
+  "decimals": 9,
+  "capabilities": [],
+  "runtime": {
+    "type": "legacy"
+  },
+  "nativeRoute": "mwc-sdk",
+  "coin": {
+    "id": "mwc",
+    "name": "MimbleWimbleCoin",
+    "ticker": "MWC",
+    "networkId": "mwc-mainnet",
+    "supportsMemo": false,
+    "satsPerCoin": 1000000000,
+    "walletEngine": "mwc-local"
+  },
+  "icon": "icon.svg"
+}

@@ -12,15 +12,26 @@ const postJson=(url,body,authorization,timeout)=>new Promise((resolve,reject)=>{
   request.setTimeout(timeout,()=>request.destroy(new Error('Local MWC RPC timed out')))
   request.on('error',reject);request.end(data)
 })
+
+const envelopeContext = (direction, method, id) => Buffer.concat(
+  ['mwc-owner-api-v3', direction, '2.0', method, 'string', id].flatMap(value => {
+    const field = Buffer.from(value, 'utf8')
+    const size = Buffer.alloc(8)
+    size.writeBigUInt64BE(BigInt(field.length))
+    return [size, field]
+  }),
+)
+
 // The reference wallet's Owner API v3 uses secp256k1 ECDH followed by AES-GCM.
 // This client is exclusively for a private loopback process, never a backend.
 class MwcOwnerRpc{
-  constructor(port,password){this.url=`http://127.0.0.1:${port}/v3/owner`;this.auth='Basic '+Buffer.from('mwc:'+password).toString('base64');this.id=0;this.key=null}
-  async raw(method,params,timeout=60000){
+  constructor(port,password,{authenticateEnvelope=false}={}){this.url=`http://127.0.0.1:${port}/v3/owner`;this.auth='Basic '+Buffer.from('mwc:'+password).toString('base64');this.id=0;this.key=null;this.authenticateEnvelope=authenticateEnvelope}
+  async raw(method,params,timeout=60000,id=++this.id){
     // Native HTTP avoids fetch's fixed 300-second response-header deadline
     // during a full recovery scan, while retaining an explicit upper bound.
-    const body=await postJson(this.url,{jsonrpc:'2.0',id:++this.id,method,params},this.auth,timeout)
+    const body=await postJson(this.url,{jsonrpc:'2.0',id,method,params},this.auth,timeout)
     if(body.error)throw new Error(`Local MWC ${method} failed (${body.error.code})`)
+    if(this.authenticateEnvelope&&(body.id!==id||body.jsonrpc!=='2.0'))throw new Error('Local MWC RPC response does not match the request')
     return body.result??body
   }
   unwrap(result,method){
@@ -40,13 +51,23 @@ class MwcOwnerRpc{
   async call(method,params,timeout){
     if(!this.key)await this.initialize()
     const nonce=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',this.key,nonce)
-    const plain=Buffer.from(JSON.stringify({jsonrpc:'2.0',id:++this.id,method,params}))
+    const id = this.authenticateEnvelope ? String(++this.id) : ++this.id
+    const requestMethod = 'encrypted_request_v3'
+    if (this.authenticateEnvelope) cipher.setAAD(envelopeContext('request', requestMethod, id))
+    const plain=Buffer.from(JSON.stringify({jsonrpc:'2.0',id,method,params}))
     const body_enc=Buffer.concat([cipher.update(plain),cipher.final(),cipher.getAuthTag()]).toString('base64');plain.fill(0)
-    const result=this.unwrap(await this.raw('encrypted_request_v3',{nonce:nonce.toString('hex'),body_enc},timeout),'encrypted request')
+    const result=this.unwrap(await this.raw(requestMethod,{nonce:nonce.toString('hex'),body_enc},timeout,
+      this.authenticateEnvelope ? id : undefined),'encrypted request')
     const encrypted=Buffer.from(result.body_enc,'base64'),decipher=crypto.createDecipheriv('aes-256-gcm',this.key,Buffer.from(result.nonce,'hex'))
+    if (this.authenticateEnvelope) decipher.setAAD(envelopeContext('response', 'encrypted_response_v3', id))
     decipher.setAuthTag(encrypted.subarray(-16))
     const decoded=Buffer.concat([decipher.update(encrypted.subarray(0,-16)),decipher.final()])
-    try{const response=JSON.parse(decoded);if(response.error)throw new Error(`Local MWC ${method} failed (${response.error.code})`);return this.unwrap(response.result,method)}finally{decoded.fill(0)}
+    try{
+      const response=JSON.parse(decoded)
+      if(response.error)throw new Error(`Local MWC ${method} failed (${response.error.code})`)
+      if(this.authenticateEnvelope&&(response.id!==id||response.jsonrpc!=='2.0'))throw new Error('Local MWC encrypted response does not match the request')
+      return this.unwrap(response.result,method)
+    }finally{decoded.fill(0)}
   }
   close(){this.key?.fill(0);this.key=null;this.auth=''}
 }

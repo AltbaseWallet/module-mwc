@@ -5,6 +5,7 @@ const {base58check}=require('@scure/base'),{sha256}=require('@noble/hashes/sha25
 const {MwcOwnerRpc}=require('./owner-rpc.cjs')
 const {freePort,waitFor,stopProcess}=require('../../../src/wallet-engines/sdk/process.cjs')
 const {units,format,integer}=require('../../../src/wallet-engines/sdk/planner.cjs')
+const {isLocalWalletTransactionId}=require('../../../electron/local-wallet-transaction-id.cjs')
 const validate=address=>{try{const b=base58check(sha256).decode(address);if(b.length!==35||b[0]!==1||b[1]!==69)return false;secp256k1.ProjectivePoint.fromHex(b.slice(2));return true}catch{return false}}
 const identity=mnemonic=>{
   if(!validateMnemonic(mnemonic,wordlist))throw new Error('Invalid recovery phrase')
@@ -25,6 +26,7 @@ const history=(address,rows,height,limit=50,offset=0)=>{
 }
 const createRuntime=context=>{
   let active=null,generation=0
+  const submissionError=(message,txid)=>Object.assign(new Error(message),{txid,uncertain:true})
   const config=async(state,mqs)=>{
     const quote=value=>JSON.stringify(value)
     await fs.promises.mkdir(state.dir,{recursive:true,mode:0o700})
@@ -132,18 +134,30 @@ const createRuntime=context=>{
     if(fee>BigInt(Number.MAX_SAFE_INTEGER))throw new Error('Unsafe MWC fee')
     return{amountCoin:format(net,9),feeCoin:format(fee,9),feeSatoshis:Number(fee)}
   }
-  const send=async params=>{
+  const prepareTransfer=async params=>{
     const approved=await plan(params),state=current(params.fromAddress)
     if(params.sendMax&&units(params.amountCoin,9)!==units(approved.amountCoin,9))throw new Error('MAX changed; review the current amount')
     const slate=await state.rpc.call('init_send_tx',{token:state.token,args:{amount:units(approved.amountCoin,9).toString(),amount_includes_fee:false,minimum_confirmations:1,max_outputs:500,num_change_outputs:1,selection_strategy_is_use_all:!!params.sendMax,estimate_only:false,min_fee:approved.feeSatoshis,send_args:{method:'mwcmqs',dest:params.toAddress,finalize:true,post_tx:false,fluff:false}}},180000)
     if(integer(slate.fee)!==BigInt(approved.feeSatoshis)||integer(slate.amount)!==units(approved.amountCoin,9))throw new Error('MWC fee or amount changed; transaction was not broadcast')
     const kernel=slate.tx?.body?.kernels?.[0]?.excess
-    if(!kernel)throw new Error('MWC wallet returned no finalized transaction kernel')
-    await state.rpc.call('post_tx',{token:state.token,tx:slate.tx,fluff:false})
-    return{txid:kernel,...approved}
+    if(!isLocalWalletTransactionId('mwc',kernel))throw new Error('MWC wallet returned no valid finalized transaction kernel')
+    if(state!==active||state.cancelled)throw new Error('Wallet locked before MWC submission')
+    const receipt={txid:kernel.toLowerCase(),...approved}
+    state.preparedTransfer={receipt,transaction:slate.tx}
+    return receipt
   }
+  const broadcastPrepared=async({txid})=>{
+    if(!isLocalWalletTransactionId('mwc',txid))throw new Error('Invalid MWC transaction kernel')
+    const state=active,prepared=state?.preparedTransfer
+    if(prepared?.receipt.txid!==txid)throw submissionError('The prepared MWC transaction is no longer available',txid)
+    state.preparedTransfer=null
+    try { await state.rpc.call('post_tx',{token:state.token,tx:prepared.transaction,fluff:false}) }
+    catch { throw submissionError('MWC relay did not confirm the submission result',txid) }
+    return prepared.receipt
+  }
+  const send=async params=>broadcastPrepared(await prepareTransfer(params))
   const stopActive=async()=>{const previous=active;active=null;if(previous){previous.cancelled=true;await stopProcess(previous.child);previous.rpc?.close()}}
   const close=async()=>{++generation;await stopActive()}
-  return{derive,validate:async({address})=>({valid:validate(address)}),snapshot,status:params=>snapshot({...params,address:active?.address,includeHistory:false}),plan,send,export:async({mnemonic})=>{identity(mnemonic);return{secret:mnemonic}},close}
+  return{derive,validate:async({address})=>({valid:validate(address)}),snapshot,status:params=>snapshot({...params,address:active?.address,includeHistory:false}),plan,prepare:prepareTransfer,broadcastPrepared,send,export:async({mnemonic})=>{identity(mnemonic);return{secret:mnemonic}},close}
 }
 module.exports={createRuntime,validate,history,identity}

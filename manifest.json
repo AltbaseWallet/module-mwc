@@ -4,7 +4,7 @@
   "id": "mwc",
   "name": "MimbleWimbleCoin",
   "ticker": "MWC",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "kind": "privacy",
   "networkId": "mwc-mainnet",
   "decimals": 9,

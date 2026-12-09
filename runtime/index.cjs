@@ -6,6 +6,7 @@ const {MwcOwnerRpc}=require('./owner-rpc.cjs')
 const {freePort,waitFor,stopProcess}=require('../../../src/wallet-engines/sdk/process.cjs')
 const {units,format,integer}=require('../../../src/wallet-engines/sdk/planner.cjs')
 const {isLocalWalletTransactionId}=require('../../../electron/local-wallet-transaction-id.cjs')
+const RECOVERY_RETRY_DELAY_MS=60_000
 const validate=address=>{try{const b=base58check(sha256).decode(address);if(b.length!==35||b[0]!==1||b[1]!==69)return false;secp256k1.ProjectivePoint.fromHex(b.slice(2));return true}catch{return false}}
 const identity=mnemonic=>{
   if(!validateMnemonic(mnemonic,wordlist))throw new Error('Invalid recovery phrase')
@@ -66,29 +67,47 @@ const createRuntime=context=>{
     state.starting=(async()=>{
       state.rpc.close();await stopProcess(state.child)
       if(state.cancelled)return
-      await launch(state,true,password)
+      try{
+        await launch(state,true,password)
+      }catch(error){
+        if(state.cancelled)return
+        context.onDiagnostic?.({event:'mqs-start-failed',message:error.message})
+        state.rpc?.close()
+        await stopProcess(state.child)
+        if(state.cancelled)return
+        // A failed receiver transport must not prevent local balance recovery.
+        await launch(state,false,password)
+      }
       state.ready=true
       await rescan(state)
     })().catch(()=>{state.error='Local MWC wallet or MQS listener failed to start; reopen the wallet to retry'})
     return{address:state.address}
   }
   const rescan=async state=>{
-    if(state.scanning||state.cancelled)return
+    if(state.scanning||state.cancelled||state.nextRecoveryAttempt>Date.now())return
     const marker=path.join(state.dir,'scan-complete.json')
     if(fs.existsSync(marker)){state.scanned=true;return}
-    state.scanning=true;state.scanError=null
+    state.scanning=true
     try{
-      await state.rpc.call('scan',{token:state.token,start_height:1,delete_unconfirmed:false},1800000)
+      if(!state.recoveryScanned){
+        await state.rpc.call('scan',{token:state.token,start_height:1,delete_unconfirmed:false},1800000)
+        state.recoveryScanned=true
+      }
       if(state.cancelled)return
       const [fresh,summary]=await state.rpc.call('retrieve_summary_info',{token:state.token,refresh_from_node:true,minimum_confirmations:1})
-      if(!fresh||Number(summary.last_confirmed_height)<1)throw new Error('MWC scan did not reach a verified node height')
-      await fs.promises.writeFile(marker,JSON.stringify({completedAt:new Date().toISOString(),height:summary.last_confirmed_height}),{mode:0o600})
+      const height=Number(summary.last_confirmed_height)
+      if(!fresh||!Number.isSafeInteger(height)||height<1)throw new Error('MWC scan did not reach a verified node height')
+      if(state.cancelled)return
+      await fs.promises.writeFile(marker,JSON.stringify({completedAt:new Date().toISOString(),height}),{mode:0o600})
       state.scanned=true
-    }catch(error){state.scanError='MWC recovery scan could not finish; reopen the wallet to retry. Existing scan data has been preserved';context.onDiagnostic?.({event:'scan-failed',message:error.message})}finally{state.scanning=false}
+    }catch(error){
+      state.nextRecoveryAttempt=Date.now()+RECOVERY_RETRY_DELAY_MS
+      context.onDiagnostic?.({event:'scan-failed',message:error.message})
+    }finally{state.scanning=false}
   }
   const derive=async({mnemonic})=>{
     const {id,password}=identity(mnemonic)
-    if(active?.id===id&&!active.error&&!active.scanError)return active.preparing
+    if(active?.id===id&&!active.error)return active.preparing
     const revision=++generation
     await stopActive()
     if(revision!==generation)throw new Error('Wallet was locked during restoration')
@@ -96,12 +115,13 @@ const createRuntime=context=>{
     state.preparing=prepare(state,mnemonic,password).catch(()=>{state.error='Local MWC wallet could not be opened';throw new Error(state.error)})
     return state.preparing
   }
-  const current=address=>{if(!active||active.address!==address)throw new Error('Unlock this MWC wallet before checking its balance');if(active.error)throw new Error(active.error);if(active.scanError)throw new Error(active.scanError);return active}
+  const current=address=>{if(!active||active.address!==address)throw new Error('Unlock this MWC wallet before checking its balance');if(active.error)throw new Error(active.error);return active}
   const snapshot=async({address,network,includeHistory=true,historyLimit=50,historyOffset=0})=>{
     const state=current(address),target=network?.blocks
     if(!Number.isSafeInteger(target)||target<1)throw new Error('Current MWC node height is unavailable')
     if(!state.ready||!state.scanned||state.scanning){
       if(state.ready){
+        if(!state.scanned&&!state.scanning)void rescan(state)
         const messages=await state.rpc.call('get_updater_messages',{count:100}).catch(()=>[])
         for(const message of messages){
           if(Array.isArray(message.Scanning))state.scanPercent=Math.max(state.scanPercent||0,message.Scanning[2])
